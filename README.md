@@ -459,6 +459,20 @@ saas-sentry ledger restore --backup backups/sentry-2026-10-29.sqlite --database 
 
 Store backups with the same access controls and retention rules as the live database because they contain employee identities, reviewer decisions, exception evidence, and reassignment history. Stop writers before restoring and retain a separate copy of the current database until the restored state has been checked.
 
+#### Tenant-scoped PostgreSQL event store
+
+Install the optional PostgreSQL driver with `pip install 'saas-sentry[postgres]'`. The versioned `tenant-db` migrations create an append-only JSON event table, tenant-scoped lookup index, and forced row-level security policy. `SAAS_SENTRY_DATABASE_URL` supplies the DSN; a tenant ID is required for every read and write and is set transaction-locally before querying. Use a non-superuser application role without `BYPASSRLS`; database superusers can bypass row-level security. Existing CSV and SQLite workflows remain available, so migrate a domain ledger only after validating that domain's PostgreSQL integration and backup/restore runbook.
+
+```bash
+export SAAS_SENTRY_DATABASE_URL='postgresql://sentry_app:***@db.example.com/sentry'
+saas-sentry tenant-db migrate
+saas-sentry tenant-db append --tenant-id acme --event-type access_review \
+  --subject-id finding-123 --payload review-event.json
+saas-sentry tenant-db list --tenant-id acme --event-type access_review --limit 100
+```
+
+The event API does not infer a tenant from an untrusted request field. A hosting layer must bind the authenticated organization to `--tenant-id` or the store API argument. Use PostgreSQL migration backups and test restores independently from SQLite backups.
+
 ### Savings realization report
 
 The action ledger records estimated and actual annual savings when a reclaim is completed. Generate a CSV report to compare those amounts, see the realization percentage and variance, track estimated savings still in the proposed/approved pipeline, and group results by owner, application, department, cost center, and completion month:
@@ -510,6 +524,13 @@ saas-sentry dashboard --hr examples/hr.csv --usage examples/usage.csv \
 ```
 
 Reviewers can map a provider user to one exact HR employee or mark it as a shared account. Corrections are appended with reviewer, timestamp, and note, appear in dashboard history, and are applied by later reconciliation runs with `identity reconcile --mapping-rules state/identity-corrections.csv`. Shared identities are kept visible in reconciliation but excluded from person-level matching. The review route requires `review:write`; application-scoped principals only see and correct identities with app access inside their assigned scope.
+
+For additional per-product activity, `usage-import` normalizes Microsoft Graph active-user reports (D7, D30, D90, or D180) and Atlassian organization user activity to the standard usage CSV schema. The Graph app needs `Reports.Read.All`; Atlassian uses an organization API key and org ID. Atlassian may omit email, so provide an `account_id,email,employee_id,employee` identity map when the account export does not return it. Microsoft activity is returned as a preauthenticated report download; the downloader intentionally does not forward the Graph bearer token to that URL. Activity timestamps can be delayed by the source provider.
+
+```bash
+saas-sentry usage-import microsoft365 --period D90 --output usage-m365.csv
+saas-sentry usage-import atlassian --identity-map atlassian-account-map.csv --output usage-atlassian.csv
+```
 
 Administrators can manage saved mappings in the **Saved identity mappings** dashboard table. Search by provider, provider user ID, HR target, application, or conflict; correct a mapping, change it to a shared account, or deactivate it. Deactivation is an append-only audit event, so the previous decision remains in correction history and can be reactivated by saving a new correction. A newer directory snapshot is compared with each saved mapping; if the provider identity now resolves to another HR person, the dashboard marks the rule as a conflict and reconciliation skips that stale override until an administrator reviews it. Directory freshness uses the row's optional `imported_at` timestamp or, when absent, the directory CSV modification time. The dashboard grants mapping management to admins with `identity:manage`; scoped admins must also have access to the identity's application.
 
@@ -583,6 +604,22 @@ Use `--resolved-as completed` when the tenant confirms the license was removed; 
 
 Supported providers are selected with `--provider microsoft365`, `--provider google_workspace`, `--provider github_copilot`, `--provider slack`, or `--provider zoom`. Previewing does not require provider credentials. Provider mutations require `--execute`.
 
+Bulk execution remains preview-first and requires an explicit per-application policy CSV. `max_batch_size` is enforced per app; optional local `window_start`, `window_end`, and IANA `timezone` constrain execution hours; `require_executor_separation=true` requires the executor to differ from the action approver. A failed or timed-out operation remains in the recovery queue and cannot be retried until separately reconciled.
+
+```csv
+application,max_batch_size,window_start,window_end,timezone,require_executor_separation
+Slack,5,09:00,17:00,Asia/Kolkata,true
+Zoom,2,10:00,16:00,UTC,true
+```
+
+```bash
+saas-sentry actions execute-batch --findings findings.csv --billing imports/slack/billing.csv \
+  --file actions.csv --execution-ledger execution-events.csv --action-id ACTION_1 \
+  --action-id ACTION_2 --provider slack --executed-by operator@example.com \
+  --policy execution-policy.csv
+saas-sentry execution-recovery --ledger execution-events.csv --output recovery-queue.csv
+```
+
 Slack actions remove a standard member from a Slack Enterprise Grid workspace through [`admin.users.remove`](https://api.slack.com/methods/admin.users.remove), which requires the `admin.users:write` scope and a workspace/team ID. The importer records the workspace ID when available; otherwise pass `--team-id` during import. Zoom actions re-read the user and change the account type from Licensed (`2`) to Basic (`1`) through the [Zoom Update User API](https://developers.zoom.us/docs/api/users/). Both adapters verify the live target before mutation and skip or refuse changed account states.
 
 After a provider sync, verify executed actions against its complete `billing.csv` snapshot. The command uses the sibling `import.json` metadata to check the provider and assignment count, then appends each result to a verification event ledger and writes a CSV for follow-up:
@@ -629,8 +666,14 @@ For action-level evidence, use `savings-attribution`. Normalized invoice inputs 
 
 ```bash
 saas-sentry savings-attribution --actions actions.csv --findings findings.csv \
-  --baseline-invoice before.csv --current-invoice after.csv --output attribution.csv
+  --baseline-invoice before.csv --current-invoice after.csv \
+  --reviews-ledger attribution-reviews.csv --output attribution.csv
+saas-sentry savings-review --ledger attribution-reviews.csv --action-id ACTION_ID \
+  --period 2026-09-01/2026-10-01 --decision corrected --reviewed-by finance@example.com \
+  --corrected-observed-annual 1234.56 --invoice-refs INV-12:LINE-4 --note "Credit belongs to another seat"
 ```
+
+Negative invoice lines are retained as credits. Optional `service_period_start` and `service_period_end` line columns prorate charges over their service dates. Split rows are summed under identity or stable line-item matches; the report breaks out quantity movement and price movement when corresponding line IDs or SKUs carry quantity and unit price. Review decisions are append-only by action and invoice period; corrected values are marked reviewed and are not automatically marked verified.
 
 Tier downgrade outcomes have their own action-level report. It follows approved actions through provider verification, matches later invoice rows to the user or tier/line item, prorates the observed reduction to a 365-day year, and keeps an observed invoice reduction distinct from verified savings. Confidence and match rationale are included; lower-confidence application or contract matches are never labeled verified. Optional approved contract versions and renewal decisions add commitment changes and owner decisions to the report.
 
@@ -641,6 +684,15 @@ saas-sentry tier-savings --actions tier-actions.csv \
   --output tier-savings.csv
 ```
 
+Rank the next work queue using expected savings, evidence confidence, renewal proximity, and an optional app-effort estimate. Add a `savings-outcomes` report to show realized invoice savings alongside each recommendation.
+
+```bash
+saas-sentry prioritize --findings findings.csv --effort application-effort.csv \
+  --outcomes savings-outcomes.csv --as-of 2026-12-03 --output prioritized-recommendations.csv
+```
+
+The effort CSV uses `application,effort_hours`; the ranking includes its component points and rationale so teams can tune the deterministic scoring rules.
+
 The dashboard's **Tier downgrade savings** table uses the same `--tier-actions`, `--invoice-baseline`, and `--invoice-current` inputs. Add `--contracts-ledger` and `--renewals-ledger` to include renewal commitment changes and decisions. Approved but unexecuted actions remain visible as awaiting execution; invoice periods ending before provider verification are explicitly flagged.
 
 ### Scheduled provider syncs
@@ -650,10 +702,12 @@ Run provider import and analysis once with `--once`, or keep the process running
 ```bash
 saas-sentry sync --provider microsoft365 --hr hr.csv --pricing m365-pricing.csv \
   --output-dir imports/microsoft365 --action-ledger actions.csv \
-  --execution-ledger execution-events.csv --once
+  --execution-ledger execution-events.csv --tier-action-ledger tier-actions.csv --once
 ```
 
 Each cycle writes `reports/<run-id>/reclaim-verification.csv` and appends outcomes to `reclaim-verification-events.csv` under the sync output directory by default. Use `--verification-ledger` to choose a different event-log path. Both ledgers are optional, but must be supplied together. A changed assignment stays in the report as a follow-up; it is never automatically retried or marked reclaimed.
+
+When `--tier-action-ledger` is set, each complete import is also compared with completed downgrade actions. `tier-verification-events.csv` records the import ID, expected and observed tier, and statuses such as `tier_verified`, `downgrade_not_reflected`, `assignment_changed`, or `assignment_missing`; the latest report is written to `reports/latest-tier-verification.csv`.
 
 ```bash
 saas-sentry sync --provider microsoft365 --hr examples/hr.csv \

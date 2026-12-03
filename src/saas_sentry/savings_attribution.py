@@ -37,6 +37,11 @@ class SavingsAttribution:
     confidence_reason: str
     invoice_reduction_observed: bool
     savings_verified: bool
+    review_decision: str = ""
+    reviewed_by: str = ""
+    review_note: str = ""
+    review_invoice_refs: str = ""
+    period: str = ""
 
 
 @dataclass(frozen=True)
@@ -82,15 +87,26 @@ def _rows(path: Path) -> tuple[list[dict[str, str]], date, date]:
             amount = Decimal(row["actual_billed_cost_inr"])
         except (ValueError, InvalidOperation) as exc:
             raise InputError(f"{path}:{line}: invalid dates or billed amount") from exc
-        if end <= start or not amount.is_finite() or amount < 0:
+        if end <= start or not amount.is_finite():
             raise InputError(f"{path}:{line}: billing period or amount is invalid")
+        for start_field, end_field in (("service_period_start", "service_period_end"),
+                                       ("charge_period_start", "charge_period_end")):
+            if row.get(start_field) or row.get(end_field):
+                try:
+                    service_start = date.fromisoformat(row[start_field][:10])
+                    service_end = date.fromisoformat(row[end_field][:10])
+                except (KeyError, ValueError) as exc:
+                    raise InputError(f"{path}:{line}: {start_field}/{end_field} must be supplied as valid dates") from exc
+                if service_end <= service_start:
+                    raise InputError(f"{path}:{line}: service/charge period end must follow its start")
+                break
         for field in ("quantity", "unit_price_inr"):
             if row.get(field):
                 try:
                     metric = Decimal(row[field])
                 except InvalidOperation as exc:
                     raise InputError(f"{path}:{line}: {field} must be numeric") from exc
-                if not metric.is_finite() or metric < 0:
+                if not metric.is_finite() or (metric < 0 and not (field == "quantity" and amount < 0)):
                     raise InputError(f"{path}:{line}: {field} must be finite and non-negative")
         periods.add((start, end))
     if len(periods) != 1:
@@ -102,6 +118,52 @@ def _amount(rows: list[dict[str, str]]) -> Decimal:
     return sum((Decimal(row["actual_billed_cost_inr"]) for row in rows), Decimal("0"))
 
 
+def _annualized_amount(rows: list[dict[str, str]], fallback_days: Decimal) -> Decimal:
+    total = Decimal("0")
+    for row in rows:
+        days = fallback_days
+        for start_field, end_field in (("service_period_start", "service_period_end"),
+                                       ("charge_period_start", "charge_period_end")):
+            if row.get(start_field) and row.get(end_field):
+                days = Decimal((date.fromisoformat(row[end_field][:10])
+                                - date.fromisoformat(row[start_field][:10])).days)
+                break
+        total += Decimal(row["actual_billed_cost_inr"]) * Decimal("365") / days
+    return total
+
+
+def _split_quantity_and_price(
+    baseline: list[dict[str, str]], current: list[dict[str, str]],
+    baseline_days: Decimal, current_days: Decimal,
+) -> tuple[Decimal, Decimal]:
+    """Decompose comparable split lines by stable line ID or SKU, including price movement."""
+    def grouped(rows):
+        result: dict[tuple[str, str], list[dict[str, str]]] = {}
+        for row in rows:
+            key = ("line_item_id", row.get("line_item_id", "")) if row.get("line_item_id") else (
+                "sku", row.get("sku", ""))
+            if key[1] and row.get("quantity") and row.get("unit_price_inr"):
+                result.setdefault(key, []).append(row)
+        return result
+
+    old_groups, new_groups = grouped(baseline), grouped(current)
+    quantity_savings = Decimal("0")
+    price_change = Decimal("0")
+    for key in old_groups.keys() & new_groups.keys():
+        old_rows, new_rows = old_groups[key], new_groups[key]
+        old_qty = sum((Decimal(row["quantity"]) for row in old_rows), Decimal("0"))
+        new_qty = sum((Decimal(row["quantity"]) for row in new_rows), Decimal("0"))
+        old_amount = sum((Decimal(row["quantity"]) * Decimal(row["unit_price_inr"])
+                          for row in old_rows), Decimal("0"))
+        new_amount = sum((Decimal(row["quantity"]) * Decimal(row["unit_price_inr"])
+                          for row in new_rows), Decimal("0"))
+        old_price = old_amount / old_qty if old_qty else Decimal("0")
+        new_price = new_amount / new_qty if new_qty else Decimal("0")
+        quantity_savings += (old_qty * old_price / baseline_days - new_qty * old_price / current_days) * Decimal("365")
+        price_change += new_qty * (old_price / baseline_days - new_price / current_days) * Decimal("365")
+    return quantity_savings, price_change
+
+
 def _same_assignment(row: dict[str, str], finding: dict[str, str]) -> bool:
     return (_norm(row.get("application", "")) == _norm(finding.get("application", ""))
             and _norm(row.get("cost_center", "") or "Unassigned")
@@ -110,6 +172,7 @@ def _same_assignment(row: dict[str, str], finding: dict[str, str]) -> bool:
 
 def attribute_savings(
     actions_path: Path, findings_path: Path, baseline_invoice_path: Path, current_invoice_path: Path,
+    *, reviews_path: Path | None = None,
 ) -> tuple[SavingsAttribution, ...]:
     """Attribute invoice movement to reclaimed actions with explicit evidence confidence."""
     findings = _findings(findings_path)
@@ -117,6 +180,11 @@ def attribute_savings(
     current, current_start, current_end = _rows(current_invoice_path)
     if baseline_end > current_start:
         raise InputError("baseline invoice period must end on or before current invoice period starts")
+    reviews: dict[tuple[str, str], dict[str, str]] = {}
+    if reviews_path:
+        from .attribution_reviews import list_attribution_reviews
+        for item in list_attribution_reviews(reviews_path):
+            reviews[(item["action_id"], item["period"])] = item
     baseline_days = Decimal((baseline_end - baseline_start).days)
     current_days = Decimal((current_end - current_start).days)
     output: list[SavingsAttribution] = []
@@ -169,25 +237,33 @@ def attribute_savings(
                 matched_current, matched_baseline = contract_current, contract_baseline
                 confidence, reason = "medium", "matched by contract, application, and cost center"
         before, after = _amount(matched_baseline), _amount(matched_current)
-        observed = before / baseline_days * Decimal("365") - after / current_days * Decimal("365")
+        annualized_before = _annualized_amount(matched_baseline, baseline_days)
+        annualized_after = _annualized_amount(matched_current, current_days)
+        observed = annualized_before - annualized_after
         observed = observed.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         quantity_savings = Decimal("0")
         price_change = Decimal("0")
-        if len(matched_baseline) == len(matched_current) == 1:
-            old, new = matched_baseline[0], matched_current[0]
-            try:
-                old_qty, new_qty = Decimal(old["quantity"]), Decimal(new["quantity"])
-                old_price, new_price = Decimal(old["unit_price_inr"]), Decimal(new["unit_price_inr"])
-                quantity_savings = (old_qty - new_qty) * old_price * Decimal("365") / baseline_days
-                price_change = new_qty * (
-                    old_price * Decimal("365") / baseline_days
-                    - new_price * Decimal("365") / current_days
-                )
-            except (KeyError, InvalidOperation, ZeroDivisionError):
-                pass
+        try:
+            quantity_savings, price_change = _split_quantity_and_price(
+                matched_baseline, matched_current, baseline_days, current_days,
+            )
+        except (InvalidOperation, ZeroDivisionError):
+            pass
         reduction = observed > 0
         verified = (reduction and confidence == "high"
                     and quantity_savings >= action.estimated_annual_savings_inr * Decimal("0.8"))
+        period_key = f"{current_start.isoformat()}/{current_end.isoformat()}"
+        review = reviews.get((action.action_id, period_key), {})
+        if review.get("decision") == "corrected":
+            observed = Decimal(review["corrected_observed_annual_inr"]).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP,
+            )
+            reduction = observed > 0
+            verified = False
+            confidence, reason = "reviewed", "reviewer supplied corrected invoice attribution"
+        elif review.get("decision") == "rejected":
+            observed, reduction, verified = Decimal("0.00"), False, False
+            confidence, reason = "none", "reviewer rejected this invoice match"
         output.append(SavingsAttribution(
             action.action_id, action.finding_id, finding.get("application", ""), action.owner,
             finding.get("cost_center", "") or "Unassigned", finding.get("contract_id", ""),
@@ -201,6 +277,8 @@ def attribute_savings(
             price_change.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
             action.estimated_annual_savings_inr.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
             confidence, reason, reduction, verified,
+            review.get("decision", ""), review.get("reviewed_by", ""),
+            review.get("note", ""), review.get("invoice_refs", ""), period_key,
         ))
     return tuple(output)
 

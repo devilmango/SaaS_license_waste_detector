@@ -227,6 +227,25 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(result["outcomes"][0]["period"], "2026-09-01/2026-10-01")
         self.assertEqual(result["attributions"][0]["confidence"], "low")
         self.assertFalse(result["attributions"][0]["savings_verified"])
+        reviews = self.root / "attribution-reviews.csv"
+        self.options["attribution_reviews"] = reviews
+        attribution = result["attributions"][0]
+        status, _, body = route_request(
+            "POST", f"/api/attributions/{attribution['action_id']}/review", self.options,
+            principal=Principal("finance@example.com", "reviewer"),
+            body=json.dumps({"decision": "corrected", "corrected_observed_annual_inr": "1234.56",
+                             "invoice_refs": "inv-2:seat-3", "note": "Invoice adjustment reviewed"}).encode(),
+        )
+        self.assertEqual(status, 200, body)
+        status, _, body = route_request("GET", "/api/savings-outcomes", self.options,
+                                        principal=Principal("admin@example.com", "admin"))
+        corrected = json.loads(body)["attributions"][0]
+        self.assertEqual(corrected["review_decision"], "corrected")
+        self.assertEqual(corrected["observed_annualized_reduction_inr"], "1234.56")
+        status, _, body = route_request("GET", "/api/priorities", self.options,
+                                        principal=Principal("admin@example.com", "admin"))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)["priorities"][0]["rank"], 1)
 
     def test_identity_match_review_queue_records_reusable_dashboard_correction(self) -> None:
         hr = self.root / "identity-hr.csv"

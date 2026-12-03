@@ -112,6 +112,8 @@ jobs:
           saas-sentry tier-savings --actions tier-actions.csv \
             --baseline-invoice examples/savings-before.csv \
             --current-invoice examples/savings-after.csv --output tier-savings.csv
+          saas-sentry prioritize --findings findings.csv --outcomes savings-outcomes.csv \
+            --as-of 2026-10-04 --output prioritized-recommendations.csv
           saas-sentry contract-model --billing examples/billing.csv \
             --contracts examples/contract-entitlements.csv \
             --contract-pricing examples/contract-pricing.csv \
@@ -214,6 +216,12 @@ jobs:
           saas-sentry import-diff --help
           saas-sentry savings-attribution --help
           saas-sentry tier-savings --help
+          saas-sentry savings-review --help
+          saas-sentry usage-import --help
+          saas-sentry prioritize --help
+          saas-sentry tenant-db --help
+          saas-sentry actions execute-batch --help
+          saas-sentry execution-recovery --help
           saas-sentry renewals remind --help
           saas-sentry actions --help
           saas-sentry actions execute --help

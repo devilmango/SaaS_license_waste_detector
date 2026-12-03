@@ -13,6 +13,7 @@ from saas_sentry.renewals import create_renewal_campaign, record_owner_decision
 from saas_sentry.savings_outcomes import build_savings_outcomes, format_savings_outcomes
 from saas_sentry.savings_attribution import attribute_savings, format_attributions
 from saas_sentry.savings_attribution import attribute_tier_savings, format_tier_attributions
+from saas_sentry.attribution_reviews import record_attribution_review
 from saas_sentry.tier_optimization import recommend_downgrades, stage_recommendations, transition_tier_action
 
 
@@ -135,6 +136,64 @@ class SavingsOutcomeTests(unittest.TestCase):
         self.assertGreater(row.price_change_inr, Decimal("0"))
         self.assertTrue(row.invoice_reduction_observed)
         self.assertFalse(row.savings_verified)
+
+    def test_split_prorated_invoice_lines_and_credits_can_be_corrected_with_audit_evidence(self) -> None:
+        action_id = self.completed_action()
+        with self.findings.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=[
+                "finding_id", "review_status", "contract_adjusted_annual_opportunity_inr", "application",
+                "contract_id", "cost_center", "review_owner", "email", "employee_id",
+            ])
+            writer.writeheader()
+            writer.writerow({"finding_id": "f-1", "review_status": "confirmed",
+                             "contract_adjusted_annual_opportunity_inr": "12000", "application": "Chat",
+                             "contract_id": "chat-contract", "cost_center": "ENG", "review_owner": "Owner",
+                             "email": "person@example.com", "employee_id": "E1"})
+        fields = ["application", "cost_center", "billing_period_start", "billing_period_end",
+                  "actual_billed_cost_inr", "email", "employee_id", "invoice_id", "line_item_id",
+                  "quantity", "unit_price_inr", "service_period_start", "service_period_end"]
+        for path, period_start, period_end, invoice_id, lines in (
+            (self.baseline, "2026-08-01", "2026-09-01", "before", [
+                {"actual_billed_cost_inr": "100", "line_item_id": "seat-a", "quantity": "2",
+                 "unit_price_inr": "50", "service_period_start": "2026-08-01", "service_period_end": "2026-08-16"},
+                {"actual_billed_cost_inr": "50", "line_item_id": "seat-b", "quantity": "1",
+                 "unit_price_inr": "50", "service_period_start": "2026-08-01", "service_period_end": "2026-09-01"},
+            ]),
+            (self.current, "2026-09-01", "2026-10-01", "after", [
+                {"actual_billed_cost_inr": "50", "line_item_id": "seat-a", "quantity": "1",
+                 "unit_price_inr": "50", "service_period_start": "2026-09-01", "service_period_end": "2026-10-01"},
+                {"actual_billed_cost_inr": "45", "line_item_id": "seat-b", "quantity": "1",
+                 "unit_price_inr": "45", "service_period_start": "2026-09-01", "service_period_end": "2026-10-01"},
+                {"actual_billed_cost_inr": "-5", "line_item_id": "credit-1", "quantity": "",
+                 "unit_price_inr": "", "service_period_start": "2026-09-01", "service_period_end": "2026-10-01"},
+            ]),
+        ):
+            with path.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=fields)
+                writer.writeheader()
+                for line in lines:
+                    writer.writerow({"application": "Chat", "cost_center": "ENG",
+                                     "billing_period_start": period_start, "billing_period_end": period_end,
+                                     "email": "person@example.com", "employee_id": "E1",
+                                     "invoice_id": invoice_id, **line})
+        rows = attribute_savings(self.actions, self.findings, self.baseline, self.current)
+        row, = rows
+        self.assertEqual(row.current_amount_inr, Decimal("90.00"))
+        self.assertEqual(row.current_invoice_id, "after")
+        self.assertGreater(row.quantity_savings_inr, Decimal("0"))
+
+        period = "2026-09-01/2026-10-01"
+        ledger = self.root / "attribution-reviews.csv"
+        record_attribution_review(ledger, action_id=action_id, period=period, decision="corrected",
+                                  reviewed_by="finance@example.com", corrected_observed_annual_inr="1234.56",
+                                  invoice_refs="after:seat-a;credit-1", note="Credit belongs to another seat")
+        corrected, = attribute_savings(self.actions, self.findings, self.baseline, self.current,
+                                       reviews_path=ledger)
+        self.assertEqual(corrected.observed_annualized_reduction_inr, Decimal("1234.56"))
+        self.assertEqual(corrected.review_decision, "corrected")
+        self.assertEqual(corrected.reviewed_by, "finance@example.com")
+        self.assertEqual(corrected.review_invoice_refs, "after:seat-a;credit-1")
+        self.assertFalse(corrected.savings_verified)
 
     def test_tier_downgrade_savings_link_to_later_invoice_and_renewal_decision(self) -> None:
         usage = self.root / "tier-usage.csv"

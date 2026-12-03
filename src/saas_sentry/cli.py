@@ -36,9 +36,13 @@ from .connectors import (
     transfer_provider_license,
 )
 from .provider_imports import list_import_snapshots, run_staged_import
+from .usage_imports import import_atlassian_usage, import_microsoft365_usage
+from .tier_drift import FIELDS as TIER_DRIFT_FIELDS, verify_tier_import
+from .prioritization import rank_recommendations
 from .savings_attribution import (
     attribute_savings, attribute_tier_savings, format_attributions, format_tier_attributions,
 )
+from .attribution_reviews import record_attribution_review
 from .savings_outcomes import build_savings_outcomes, format_savings_outcomes
 from .alerts import deliver_alerts, list_delivery_records, retry_manual_alert
 from .entitlements import analyze_entitlements, format_entitlements
@@ -83,6 +87,7 @@ from .policy import (
 )
 from .dashboard import create_server, load_dashboard_users
 from .storage import backup_database, migrate_csv_ledger, preview_restore, restore_database, verify_database
+from .postgres_store import append_tenant_event, list_tenant_events, migrate_postgres
 from .scheduling import next_run, run_with_retry, write_health
 from .engine import (
     InputError,
@@ -100,6 +105,7 @@ from .engine import (
 from .reports import compare_snapshots, list_snapshots, read_snapshot, render_html, report_payload, write_snapshot
 from .focus import format_focus_spend, load_focus_spend
 from .execution import build_execution_plan, ensure_plan_available, execute_plan, resolve_execution
+from .execution_controls import list_recovery_queue, validate_execution_batch
 from .monitoring import detect_anomalies, format_anomalies
 from .portfolio import (
     discover_portfolio,
@@ -144,6 +150,14 @@ def _ratio(value: str) -> Decimal:
 def _write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+def _csv_text(fields, rows) -> str:
+    output = StringIO()
+    writer = csv.DictWriter(output, fieldnames=fields)
+    writer.writeheader()
+    writer.writerows(rows)
+    return output.getvalue()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -265,6 +279,13 @@ def build_parser() -> argparse.ArgumentParser:
     forecast.add_argument("--seat-reduction-percent", type=_money, default=Decimal("0"), help="planned seat reduction before the renewal")
     forecast.add_argument("--output", type=Path, required=True)
 
+    prioritize = subparsers.add_parser("prioritize", help="rank savings recommendations by evidence, urgency, effort, and value")
+    prioritize.add_argument("--findings", type=Path, required=True)
+    prioritize.add_argument("--effort", type=Path, help="optional application,effort_hours CSV")
+    prioritize.add_argument("--outcomes", type=Path, help="optional savings outcomes CSV for realized-savings context")
+    prioritize.add_argument("--as-of", type=date.fromisoformat)
+    prioritize.add_argument("--output", type=Path, required=True)
+
     actions = subparsers.add_parser("actions", help="propose, approve, and record completed license reclaims")
     action_commands = actions.add_subparsers(dest="action_command", required=True)
     action_list = action_commands.add_parser("list", help="show latest action states from the append-only ledger")
@@ -304,7 +325,20 @@ def build_parser() -> argparse.ArgumentParser:
         default="microsoft365",
     )
     action_execute.add_argument("--executed-by", required=True)
+    action_execute.add_argument("--policy", type=Path, help="optional per-application execution policy CSV")
     action_execute.add_argument("--execute", action="store_true", help="perform the provider change; default is preview only")
+    action_execute_batch = action_commands.add_parser(
+        "execute-batch", help="preview or execute a policy-limited batch of approved provider reclaims",
+    )
+    action_execute_batch.add_argument("--findings", type=Path, required=True)
+    action_execute_batch.add_argument("--billing", type=Path, required=True)
+    action_execute_batch.add_argument("--file", type=Path, default=Path("actions.csv"))
+    action_execute_batch.add_argument("--execution-ledger", type=Path, default=Path("execution-events.csv"))
+    action_execute_batch.add_argument("--action-id", action="append", required=True)
+    action_execute_batch.add_argument("--provider", choices=("microsoft365", "google_workspace", "github_copilot", "slack", "zoom"), required=True)
+    action_execute_batch.add_argument("--executed-by", required=True)
+    action_execute_batch.add_argument("--policy", type=Path, required=True, help="per-app limits, windows, and separation rules")
+    action_execute_batch.add_argument("--execute", action="store_true", help="perform provider changes; default is preview")
     action_resolve = action_commands.add_parser(
         "resolve-execution", help="record an independent human reconciliation of an ambiguous provider result",
     )
@@ -328,6 +362,9 @@ def build_parser() -> argparse.ArgumentParser:
     action_verify_provider.add_argument("--provider", choices=("microsoft365", "google_workspace", "github_copilot", "slack", "zoom"), required=True)
     action_verify_provider.add_argument("--verification-ledger", type=Path, default=Path("reclaim-verification-events.csv"))
     action_verify_provider.add_argument("--output", type=Path, required=True, help="CSV report for this verification run")
+    recovery = subparsers.add_parser("execution-recovery", help="list ambiguous provider operations needing manual reconciliation")
+    recovery.add_argument("--ledger", type=Path, default=Path("execution-events.csv"))
+    recovery.add_argument("--output", type=Path)
     history = subparsers.add_parser("history", help="list or compare saved analysis snapshots")
     history_actions = history.add_subparsers(dest="history_command", required=True)
     history_list = history_actions.add_parser("list", help="list snapshots in a directory")
@@ -394,6 +431,15 @@ def build_parser() -> argparse.ArgumentParser:
     identity_reconcile.add_argument("--identities", type=Path, required=True)
     identity_reconcile.add_argument("--mapping-rules", type=Path, help="reviewed reusable provider-to-HR correction ledger")
     identity_reconcile.add_argument("--output", type=Path, required=True)
+
+    usage_import = subparsers.add_parser("usage-import", help="import provider usage telemetry for licensed accounts")
+    usage_importers = usage_import.add_subparsers(dest="usage_provider", required=True)
+    usage_m365 = usage_importers.add_parser("microsoft365", help="import per-service Microsoft 365 activity")
+    usage_m365.add_argument("--period", choices=("D7", "D30", "D90", "D180"), default="D90")
+    usage_m365.add_argument("--output", type=Path, required=True)
+    usage_atlassian = usage_importers.add_parser("atlassian", help="import Atlassian product activity by user")
+    usage_atlassian.add_argument("--identity-map", type=Path, help="optional account_id,email,employee_id,employee CSV")
+    usage_atlassian.add_argument("--output", type=Path, required=True)
 
     tier_optimize = subparsers.add_parser("tier-optimize", help="recommend lower license tiers from observed feature usage")
     tier_optimize.add_argument("--usage", type=Path, required=True)
@@ -463,6 +509,21 @@ def build_parser() -> argparse.ArgumentParser:
     ledger_restore.add_argument("--preview", action="store_true", help="verify and describe the restore without changing the destination")
     ledger_verify = ledger_commands.add_parser("verify", help="verify SQLite integrity and current schema")
     ledger_verify.add_argument("--database", type=Path, required=True)
+    tenant_db = subparsers.add_parser("tenant-db", help="migrate and inspect tenant-scoped PostgreSQL event storage")
+    tenant_db_commands = tenant_db.add_subparsers(dest="tenant_db_command", required=True)
+    tenant_db_migrate = tenant_db_commands.add_parser("migrate", help="apply PostgreSQL schema migrations")
+    tenant_db_migrate.add_argument("--database-url", default=os.environ.get("SAAS_SENTRY_DATABASE_URL", ""))
+    tenant_db_append = tenant_db_commands.add_parser("append", help="append a JSON audit event for one tenant")
+    tenant_db_append.add_argument("--database-url", default=os.environ.get("SAAS_SENTRY_DATABASE_URL", ""))
+    tenant_db_append.add_argument("--tenant-id", required=True)
+    tenant_db_append.add_argument("--event-type", required=True)
+    tenant_db_append.add_argument("--subject-id", required=True)
+    tenant_db_append.add_argument("--payload", type=Path, required=True, help="JSON object payload file")
+    tenant_db_list = tenant_db_commands.add_parser("list", help="list audit events within one tenant")
+    tenant_db_list.add_argument("--database-url", default=os.environ.get("SAAS_SENTRY_DATABASE_URL", ""))
+    tenant_db_list.add_argument("--tenant-id", required=True)
+    tenant_db_list.add_argument("--event-type", default="")
+    tenant_db_list.add_argument("--limit", type=_nonnegative, default=100)
 
     reassign = subparsers.add_parser(
         "reassign", help="match confirmed reclaim candidates to active license requests",
@@ -610,6 +671,7 @@ def build_parser() -> argparse.ArgumentParser:
     dashboard.add_argument("--directory-identities", type=Path, help="canonical Entra/SCIM identities CSV for identity review")
     dashboard.add_argument("--identity-corrections", type=Path, help="append-only corrections and reusable provider identity mapping rules")
     dashboard.add_argument("--tier-actions", type=Path, help="append-only tier approval, execution, and verification ledger")
+    dashboard.add_argument("--attribution-reviews", type=Path, help="append-only human invoice attribution review ledger")
     dashboard.add_argument("--exceptions", type=Path)
     dashboard.add_argument("--as-of", type=date.fromisoformat)
     dashboard.add_argument("--host", default="127.0.0.1", help="bind address; defaults to localhost")
@@ -651,7 +713,18 @@ def build_parser() -> argparse.ArgumentParser:
     attribution.add_argument("--findings", type=Path, required=True)
     attribution.add_argument("--baseline-invoice", type=Path, required=True)
     attribution.add_argument("--current-invoice", type=Path, required=True)
+    attribution.add_argument("--reviews-ledger", type=Path, help="append-only human attribution review ledger")
     attribution.add_argument("--output", type=Path, required=True)
+
+    savings_review = subparsers.add_parser("savings-review", help="confirm or correct an invoice attribution")
+    savings_review.add_argument("--ledger", type=Path, default=Path("attribution-reviews.csv"))
+    savings_review.add_argument("--action-id", required=True)
+    savings_review.add_argument("--period", required=True, help="invoice period YYYY-MM-DD/YYYY-MM-DD")
+    savings_review.add_argument("--decision", choices=("confirmed", "corrected", "rejected"), required=True)
+    savings_review.add_argument("--reviewed-by", required=True)
+    savings_review.add_argument("--corrected-observed-annual", default="")
+    savings_review.add_argument("--invoice-refs", default="", help="invoice or line-item IDs supporting the decision")
+    savings_review.add_argument("--note", default="")
 
     tier_savings = subparsers.add_parser(
         "tier-savings", help="reconcile approved tier downgrades with later invoices and renewals",
@@ -753,6 +826,8 @@ def build_parser() -> argparse.ArgumentParser:
     sync.add_argument("--action-ledger", type=Path, help="optionally verify completed reclaim actions after every provider import")
     sync.add_argument("--execution-ledger", type=Path, help="execution ledger paired with --action-ledger")
     sync.add_argument("--verification-ledger", type=Path, help="append-only reclaim verification ledger; defaults inside --output-dir")
+    sync.add_argument("--tier-action-ledger", type=Path, help="also verify completed tier downgrades after each import")
+    sync.add_argument("--tier-verification-ledger", type=Path, help="append-only tier drift verification history")
     sync.add_argument("--organization", help="GitHub organization for github-copilot")
     sync.add_argument("--identity-map", type=Path, help="GitHub login-to-HR map for github-copilot")
     sync.add_argument("--customer", default="my_customer", help="Google Workspace customer ID")
@@ -962,14 +1037,18 @@ def _actions(args: argparse.Namespace) -> int:
         )
         print(f"Proposed reclaim action {action_id}; approval is required before completion.")
         return 0
-    if args.action_command == "execute":
+    if args.action_command in {"execute", "execute-batch"}:
         inputs = (args.findings, args.billing, args.file, args.execution_ledger)
         if args.execution_ledger.resolve() in {path.resolve() for path in inputs[:-1]}:
             raise ActionError("execution ledger cannot overwrite an action or input file")
-        plan = build_execution_plan(
-            args.file, args.findings, args.billing, args.action_id, provider=args.provider,
-        )
-        ensure_plan_available(plan, args.execution_ledger)
+        action_ids = args.action_id if args.action_command == "execute-batch" else [args.action_id]
+        if len(set(action_ids)) != len(action_ids):
+            raise ActionError("execution batch contains duplicate action IDs")
+        plans = [build_execution_plan(args.file, args.findings, args.billing, action_id,
+                                      provider=args.provider) for action_id in action_ids]
+        validate_execution_batch(plans, args.file, actor=args.executed_by, policy_path=args.policy)
+        for plan in plans:
+            ensure_plan_available(plan, args.execution_ledger)
         operation_label = {
             "microsoft365": "remove",
             "google_workspace": "revoke",
@@ -977,12 +1056,11 @@ def _actions(args: argparse.Namespace) -> int:
             "slack": "remove",
             "zoom": "convert to Basic",
         }[plan.provider]
-        print(
-            f"Action {plan.action_id}: {plan.provider} would {operation_label} application {plan.application!r} "
-            f"from {plan.email}. Idempotency key: {plan.idempotency_key}."
-        )
+        for plan in plans:
+            print(f"Action {plan.action_id}: {plan.provider} would {operation_label} application "
+                  f"{plan.application!r} from {plan.email}. Idempotency key: {plan.idempotency_key}.")
         if not args.execute:
-            print("Preview only; no provider request was sent. Pass --execute to perform the approved change.")
+            print("Preview only; no provider request was sent. Pass --execute to perform approved changes.")
             return 0
         connectors = {
             "microsoft365": Microsoft365Connector.from_environment,
@@ -991,14 +1069,15 @@ def _actions(args: argparse.Namespace) -> int:
             "slack": SlackConnector.from_environment,
             "zoom": ZoomConnector.from_environment,
         }
-        connector = connectors[plan.provider]()
-        result = execute_plan(
-            plan, args.execution_ledger, actor=args.executed_by,
-            operation=lambda target: connector.remove_user_license(
-                target.provider_user_id, target.provider_license_id,
-            ),
-        )
-        print(f"Provider execution recorded as {result} in {args.execution_ledger}.")
+        connector = connectors[plans[0].provider]()
+        for plan in plans:
+            result = execute_plan(
+                plan, args.execution_ledger, actor=args.executed_by,
+                operation=lambda target: connector.remove_user_license(
+                    target.provider_user_id, target.provider_license_id,
+                ),
+            )
+            print(f"Provider execution recorded as {result} for {plan.action_id} in {args.execution_ledger}.")
         print("Verify refreshed billing data before recording actual savings with actions reclaimed.")
         return 0
     if args.action_command == "resolve-execution":
@@ -1032,6 +1111,21 @@ def _actions(args: argparse.Namespace) -> int:
         occurred_on=args.occurred_on,
     )
     print(f"Recorded {event} for action {args.action_id}.")
+    return 0
+
+
+def _execution_recovery(args: argparse.Namespace) -> int:
+    rows = list_recovery_queue(args.ledger)
+    fields = ("idempotency_key", "action_id", "provider", "status", "actor", "occurred_at",
+              "email", "application", "provider_user_id", "provider_license_id", "result")
+    content = _csv_text(fields, rows)
+    if args.output:
+        if args.output.resolve() == args.ledger.resolve():
+            raise InputError("execution recovery report cannot overwrite its ledger")
+        _write_text(args.output, content)
+    else:
+        sys.stdout.write(content)
+    print(f"{len(rows)} provider operation(s) need recovery reconciliation.", file=sys.stderr)
     return 0
 
 
@@ -1095,6 +1189,24 @@ def _forecast(args: argparse.Namespace) -> int:
     source_paths = (args.hr, args.usage, args.billing, args.contract_pricing, args.config)
     _portfolio_output(args.output, source_paths, format_forecast(rows))
     print(f"Forecast {len(rows)} active contracts into {args.output}.")
+    return 0
+
+
+def _prioritize(args: argparse.Namespace) -> int:
+    protected = {args.findings.resolve()}
+    protected.update(path.resolve() for path in (args.effort, args.outcomes) if path)
+    if args.output.resolve() in protected:
+        raise InputError("prioritization report cannot overwrite an input file")
+    rows = rank_recommendations(args.findings, as_of=args.as_of, effort_path=args.effort,
+                                outcomes_path=args.outcomes)
+    fields = tuple(rows[0].keys()) if rows else (
+        "rank", "finding_id", "application", "employee", "email", "owner", "estimated_annual_savings_inr",
+        "realized_annual_savings_inr", "outcome_period", "confidence", "renewal_date", "days_to_renewal",
+        "effort_hours", "savings_points", "confidence_points", "renewal_points", "effort_points",
+        "priority_score", "ranking_reason",
+    )
+    _write_text(args.output, _csv_text(fields, rows))
+    print(f"Ranked {len(rows)} recommendations in {args.output}.")
     return 0
 
 
@@ -1251,6 +1363,14 @@ def _identity(args: argparse.Namespace) -> int:
     return 0
 
 
+def _usage_import(args: argparse.Namespace) -> int:
+    count = (import_microsoft365_usage(args.output, period=args.period)
+             if args.usage_provider == "microsoft365" else
+             import_atlassian_usage(args.output, args.identity_map))
+    print(f"Imported usage telemetry for {count} provider user/application rows into {args.output}.")
+    return 0
+
+
 def _contracts(args: argparse.Namespace) -> int:
     if args.contracts_command == "record":
         version = record_contract_version(
@@ -1306,6 +1426,26 @@ def _ledger(args: argparse.Namespace) -> int:
         return 0
     count = migrate_csv_ledger(args.source, args.database, args.kind)
     print(f"Migrated {count} {args.kind} events from {args.source} to {args.database}.")
+    return 0
+
+
+def _tenant_db(args: argparse.Namespace) -> int:
+    if args.tenant_db_command == "migrate":
+        version = migrate_postgres(args.database_url)
+        print(f"PostgreSQL tenant event schema is current at version {version}.")
+        return 0
+    if args.tenant_db_command == "append":
+        try:
+            payload = json.loads(args.payload.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise InputError(f"cannot read valid JSON payload from {args.payload}") from exc
+        event_id = append_tenant_event(args.tenant_id, args.event_type, args.subject_id,
+                                       payload, database_url=args.database_url)
+        print(f"Appended tenant event {event_id} for {args.tenant_id}.")
+        return 0
+    rows = list_tenant_events(args.tenant_id, event_type=args.event_type,
+                              limit=args.limit, database_url=args.database_url)
+    sys.stdout.write(json.dumps(rows, ensure_ascii=False, indent=2) + "\n")
     return 0
 
 
@@ -1534,6 +1674,7 @@ def _dashboard(args: argparse.Namespace) -> int:
         "hr_identities": args.hr_identities, "directory_identities": args.directory_identities,
         "identity_corrections": args.identity_corrections,
         "tier_actions": args.tier_actions,
+        "attribution_reviews": args.attribution_reviews,
     }
     users = load_dashboard_users(args.users_env)
     server = create_server(args.host, args.port, options, users=users)
@@ -1640,12 +1781,26 @@ def _savings_outcomes(args: argparse.Namespace) -> int:
 def _savings_attribution(args: argparse.Namespace) -> int:
     inputs = {args.actions.resolve(), args.findings.resolve(), args.baseline_invoice.resolve(),
               args.current_invoice.resolve()}
+    if getattr(args, "reviews_ledger", None):
+        inputs.add(args.reviews_ledger.resolve())
     if args.output.resolve() in inputs:
         raise InputError("savings attribution output cannot overwrite an input file")
-    rows = attribute_savings(args.actions, args.findings, args.baseline_invoice, args.current_invoice)
+    rows = attribute_savings(args.actions, args.findings, args.baseline_invoice, args.current_invoice,
+                             reviews_path=getattr(args, "reviews_ledger", None))
     _write_text(args.output, format_attributions(rows))
     verified = sum(row.savings_verified for row in rows)
     print(f"Wrote {len(rows)} action-level attributions ({verified} verified) to {args.output}.")
+    return 0
+
+
+def _savings_review(args: argparse.Namespace) -> int:
+    event = record_attribution_review(
+        args.ledger, action_id=args.action_id, period=args.period, decision=args.decision,
+        reviewed_by=args.reviewed_by, note=args.note,
+        corrected_observed_annual_inr=args.corrected_observed_annual,
+        invoice_refs=args.invoice_refs,
+    )
+    print(f"Recorded {event['decision']} attribution review for {event['action_id']} in {event['period']}.")
     return 0
 
 
@@ -1885,6 +2040,17 @@ def _sync_once(args: argparse.Namespace) -> tuple[int, int]:
         raise InputError(f"unsupported sync provider {args.provider!r}")
     imported = run_staged_import(provider_name, args.output_dir, operation)
 
+    tier_actions = getattr(args, "tier_action_ledger", None)
+    if tier_actions:
+        tier_verifications = getattr(args, "tier_verification_ledger", None) or (
+            args.output_dir / "tier-verification-events.csv"
+        )
+        records = verify_tier_import(tier_actions, args.output_dir / "billing.csv", tier_verifications)
+        report_path = args.output_dir / "reports" / "latest-tier-verification.csv"
+        _write_text(report_path, _csv_text(TIER_DRIFT_FIELDS, records))
+        follow_up = sum(record["status"] != "tier_verified" for record in records)
+        print(f"Tier import verification: {len(records) - follow_up} verified, {follow_up} need follow-up. Report: {report_path}")
+
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     report_dir = args.output_dir / "reports" / stamp
     report_args = argparse.Namespace(
@@ -1938,6 +2104,10 @@ def _sync(args: argparse.Namespace) -> int:
         raise InputError("--action-ledger and --execution-ledger must be provided together")
     if getattr(args, "verification_ledger", None) and not action_ledger:
         raise InputError("--verification-ledger requires --action-ledger and --execution-ledger")
+    tier_action_ledger = getattr(args, "tier_action_ledger", None)
+    tier_verification_ledger = getattr(args, "tier_verification_ledger", None)
+    if tier_verification_ledger and not tier_action_ledger:
+        raise InputError("--tier-verification-ledger requires --tier-action-ledger")
     while True:
         def cycle():
             users, assignments = _sync_once(args)
@@ -1972,8 +2142,12 @@ def main() -> int:
             return _discover(args)
         if args.command == "forecast":
             return _forecast(args)
+        if args.command == "prioritize":
+            return _prioritize(args)
         if args.command == "actions":
             return _actions(args)
+        if args.command == "execution-recovery":
+            return _execution_recovery(args)
         if args.command == "history":
             return _history(args)
         if args.command == "monitor":
@@ -1988,6 +2162,8 @@ def main() -> int:
             return _import_health(args)
         if args.command == "identity":
             return _identity(args)
+        if args.command == "usage-import":
+            return _usage_import(args)
         if args.command == "tier-optimize":
             return _tier_optimize(args)
         if args.command == "tier-actions":
@@ -1996,6 +2172,8 @@ def main() -> int:
             return _contracts(args)
         if args.command == "ledger":
             return _ledger(args)
+        if args.command == "tenant-db":
+            return _tenant_db(args)
         if args.command == "reassign":
             return _reassign(args)
         if args.command == "reassignment":
@@ -2016,6 +2194,8 @@ def main() -> int:
             return _savings_outcomes(args)
         if args.command == "savings-attribution":
             return _savings_attribution(args)
+        if args.command == "savings-review":
+            return _savings_review(args)
         if args.command == "tier-savings":
             return _tier_savings(args)
         if args.command == "access-review":
